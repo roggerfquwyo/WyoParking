@@ -1,0 +1,9 @@
+<div class="mt-4"><h2 class="h5">{% if user.is_superuser %}Global agent token{% else %}Local agent token{% endif %}</h2>
+<p>{% if has_token %}An active token exists. Generating a new token invalidates the previous one.{% else %}No active token.{% endif %}</p>
+<button class="btn btn-outline-secondary" id="token-btn" {% if user.processing_accepted and not user.is_superuser %}disabled{% endif %}>Generate agent token</button>
+<button class="btn btn-outline-danger" id="revoke-btn" {% if not has_token %}disabled{% endif %}>Revoke token</button>
+<pre id="token-result" class="mt-2 text-wrap"></pre></div>
+<script>
+async function tokenAction(url){const r=await fetch(url,{method:'POST',headers:{'X-CSRFToken':'{{ csrf_token }}'}});const d=await r.json();if(!r.ok){document.getElementById('token-result').textContent=d.error||'Request failed';return;}if(d.agent_token){document.getElementById('token-result').textContent=d.agent_token+'\nSave this token now. It cannot be retrieved again.';document.getElementById('revoke-btn').disabled=false;const accept=document.getElementById('processing-accept');if(accept)accept.disabled=true;}else location.reload();}
+document.getElementById('token-btn').onclick=()=>tokenAction('/api/agent/credential/');document.getElementById('revoke-btn').onclick=()=>{if(confirm('Revoke the active agent token?'))tokenAction('/api/agent/revoke/');};
+</script>

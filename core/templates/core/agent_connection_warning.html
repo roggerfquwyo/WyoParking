@@ -1,0 +1,21 @@
+<div id="agent-connection-warning" class="small text-danger fw-semibold my-2" role="status" aria-live="polite" hidden></div>
+<script>
+(() => {
+    const warning = document.getElementById('agent-connection-warning');
+    async function refresh() {
+        try {
+            const response = await fetch("{% url 'agent_connection_status' %}", {cache: 'no-store', signal: AbortSignal.timeout(5000)});
+            if (!response.ok) throw new Error('Status unavailable');
+            const status = await response.json();
+            warning.textContent = status.connected ? '' : '⚠ No processing agent connected.';
+            warning.hidden = status.connected;
+        } catch (error) {
+            warning.textContent = '⚠ Unable to verify processing agent connection.';
+            warning.hidden = false;
+        } finally {
+            setTimeout(refresh, 5000);
+        }
+    }
+    refresh();
+})();
+</script>

@@ -1,0 +1,55 @@
+# Python virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Python generated files
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Django database
+db.sqlite3
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+
+# Django generated files
+staticfiles/
+media/
+*.log
+
+# Private information
+.env
+.env.*
+!.env.example
+info
+info.txt
+secrets.json
+
+# YOLO and PyTorch weights
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.safetensors
+
+# Agent generated files
+parking_images/
+output/
+outputs/
+runs/
+
+# IDE and editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Operating system files
+.DS_Store
+Thumbs.db

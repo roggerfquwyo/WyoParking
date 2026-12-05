@@ -1,0 +1,1 @@
+{% extends 'core/base.html' %}{% block title %}Request organization access{% endblock %}{% block content %}<div class="form-card"><h1 class="h3">Request organization access</h1><p>Submissions are reviewed by the WyoParking super administrator.</p><form method="post">{% csrf_token %}{{ form.as_p }}<button class="btn btn-primary">Submit request</button></form></div>{% endblock %}

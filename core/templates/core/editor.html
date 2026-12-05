@@ -1,0 +1,248 @@
+{% extends 'core/base.html' %}
+{% block title %}Edit {{ parking_lot.name }}{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center flex-wrap gap-2"><h1 class="h3">Parking lot editor</h1><div class="d-flex gap-2"><button id="save" class="btn btn-primary">Save changes</button><button id="delete-lot" class="btn btn-outline-danger">Remove parking lot</button></div></div>
+{% include 'core/agent_connection_warning.html' %}
+<div class="row g-3 my-1">
+ <div class="col-lg-6"><div class="panel"><label for="place-search" class="form-label">Search map location</label><div class="input-group"><input id="place-search" class="form-control" placeholder="City, country, town, address"><button id="search-btn" class="btn btn-outline-secondary">Search</button></div><div id="search-results" class="list-group mt-1" aria-live="polite"></div><div id="map" class="map-panel mt-2"></div><div id="map-status" class="small text-muted mt-2"></div><p class="small text-muted mt-2">Select an area to edit its map footprint. Drag map vertices to adjust the geographic outline.</p></div></div>
+ <div class="col-lg-6"><div class="panel"><label for="camera-url" class="form-label">Camera stream URL</label><input id="camera-url" class="form-control mb-2" value="{{ parking_lot.camera_url }}" placeholder="HTTP(S) camera stream or YouTube live URL"><div id="video-wrap"><div id="video-zoom-layer"><div id="video-placeholder">Enter a camera URL to preview.</div><img id="camera-img" alt="Camera preview" hidden><iframe id="youtube-player" width="100%" height="100%" style="position:absolute;top:0;left:0;width:100%;height:100%;border:0;pointer-events:none" hidden referrerpolicy="strict-origin-when-cross-origin" allow="autoplay; encrypted-media"></iframe><video id="camera-video" autoplay muted playsinline hidden></video><svg id="video-overlay" viewBox="0 0 1000 562" preserveAspectRatio="none" aria-label="Video polygon editor"></svg></div></div><div class="d-flex flex-wrap gap-2 mt-2"><button id="draw-video" class="btn btn-sm btn-outline-primary">+ Draw polygon</button><button id="finish-video" class="btn btn-sm btn-outline-secondary" disabled>Finish polygon</button><button id="cancel-video" class="btn btn-sm btn-outline-secondary" disabled>Cancel drawing</button><button id="delete-video" class="btn btn-sm btn-outline-danger" disabled>Delete selected</button></div><div class="input-group input-group-sm mt-2"><span class="input-group-text">Selected polygon</span><input id="polygon-name" class="form-control" placeholder="Select a polygon to rename" disabled></div><p class="small text-muted mt-2">Draw: click to add vertices, click near the first point or press Enter to finish. Select a polygon to drag it; drag yellow handles to edit vertices. Delete removes the selected polygon from video and map. Esc cancels drawing. Use the mouse wheel to zoom; drag empty video space to pan when zoomed. Hold Space and drag anywhere to pan; double-click to reset zoom.</p><div id="camera-status" class="small text-muted" aria-live="polite"></div></div></div>
+</div>
+<div class="row g-2 mt-1"><div class="col-md-4"><label class="form-label">Parking lot name</label><input id="lot-name" class="form-control" value="{{ parking_lot.name }}"></div><div class="col-md-8"><label class="form-label">Status</label><div class="form-control bg-light">Green = available; red = occupied. Status updates live over WebSocket.</div></div></div>
+<div class="d-flex justify-content-between mt-4"><a id="previous" class="btn btn-outline-secondary">← Previous parking lot</a><a id="next" class="btn btn-outline-secondary">Next parking lot →</a></div><div id="notice" class="mt-3" role="status"></div>
+{% endblock %}
+{% block scripts %}<script>
+const LOT_ID={{ parking_lot.id }}, ORG_ID={{ user.id }}, LOTS=[{% for p in user.parking_lots.all %}{{ p.id }}{% if not forloop.last %},{% endif %}{% endfor %}];
+const $=id=>document.getElementById(id), svg=d3.select('#video-overlay');
+let areas=[],selectedId=null,drawing=false,draft=[],draftCursor=null,tempCounter=0, cameraGeneration=0, searchMarker=null;
+const clamp=n=>Math.max(0,Math.min(1,n));
+const map=L.map('map',{editable:true,maxZoom:28,zoomSnap:0.25,zoomDelta:0.5}).setView([41.3114,-105.5911],13);
+// CARTO basemap uses a separate tile infrastructure from the OSM volunteer tile servers.
+const tiles=L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',{maxNativeZoom:19,maxZoom:28,attribution:'Tiles &copy; Esri, HERE, Garmin, OpenStreetMap contributors'}).addTo(map);
+tiles.on('tileerror',()=>{$('map-status').textContent='Map tiles could not load. Check internet access or network restrictions.'});
+const mapPolys=new Map();
+function selected(){return areas.find(a=>String(a.id)===String(selectedId));}
+function setSelected(id){selectedId=id;renderVideo();renderMap();}
+function showNotice(t,isError=false){$('notice').textContent=t;$('notice').className='mt-3 '+(isError?'text-danger':'text-success');}
+function normalized(event){const p=d3.pointer(event,svg.node());return [clamp(p[0]/1000),clamp(p[1]/562)];}
+function updateToolbar(){const item=selected();$('delete-video').disabled=!item;$('polygon-name').disabled=!item;$('polygon-name').value=item?.label||'';$('draw-video').classList.toggle('btn-primary',drawing);$('draw-video').classList.toggle('btn-outline-primary',!drawing);$('finish-video').disabled=!drawing||draft.length<3;$('cancel-video').disabled=!drawing;}
+function drawDraftPreview(){
+ svg.selectAll('.draft-shape').remove();
+ if(!drawing||!draft.length)return;
+ const pts=draft.concat(draftCursor?[draftCursor]:[]);
+ svg.append('polyline').attr('class','draft-shape').attr('points',pts.map(p=>`${p[0]*1000},${p[1]*562}`).join(' ')).attr('fill','none').attr('stroke','#00d8ff').attr('stroke-width',3).attr('stroke-dasharray',draftCursor?'none':'5 4').attr('pointer-events','none');
+ draft.forEach((p,i)=>svg.append('circle').attr('class','draft-shape').attr('cx',p[0]*1000).attr('cy',p[1]*562).attr('r',i===0?9:5).attr('fill',i===0?'#ffdb4d':'#00d8ff').attr('stroke','#222').attr('pointer-events','none'));
+}
+function videoPointString(points){return points.map(p=>`${p[0]*1000},${p[1]*562}`).join(' ');}
+function updateVideoShape(group,item){
+ group.select('polygon').attr('points',videoPointString(item.video_points));
+ group.selectAll('circle.vertex').each(function(_,i){d3.select(this).attr('cx',item.video_points[i][0]*1000).attr('cy',item.video_points[i][1]*562)});
+}
+function renderVideo(){
+ svg.selectAll('*').remove();
+ areas.forEach(a=>{
+  if(!Array.isArray(a.video_points)||a.video_points.length<3)return;
+  const active=String(a.id)===String(selectedId);
+  const g=svg.append('g').attr('data-id',a.id);
+  const poly=g.append('polygon').attr('points',videoPointString(a.video_points))
+   .attr('fill',a.occupied?'rgba(255,40,40,.35)':'rgba(0,210,80,.30)')
+   .attr('stroke',active?'#ffda47':'#fff').attr('stroke-width',active?3:2)
+   .style('cursor',drawing?'crosshair':'move');
+  if(!drawing){
+   poly.on('click',event=>{event.stopPropagation();if(String(selectedId)!==String(a.id))setSelected(a.id)});
+   poly.call(d3.drag().filter(event=>event.button===0&&!spaceHeld)
+    .on('start',function(event){
+      event.sourceEvent.stopPropagation();
+      // NEVER rebuild the SVG on drag start: that destroys D3's captured element.
+      const item=areas.find(x=>String(x.id)===String(a.id));
+      if(!item)return;
+      this.__dragStart={pointer:d3.pointer(event.sourceEvent,svg.node()),points:item.video_points.map(p=>p.slice())};
+      selectedId=a.id;updateToolbar();
+      svg.selectAll('polygon').attr('stroke',function(){return this.parentNode.dataset.id===String(a.id)?'#ffda47':'#fff'});
+    })
+    .on('drag',function(event){
+      const start=this.__dragStart,item=areas.find(x=>String(x.id)===String(a.id));
+      if(!start||!item)return;
+      const pos=d3.pointer(event.sourceEvent,svg.node());
+      let dx=(pos[0]-start.pointer[0])/1000,dy=(pos[1]-start.pointer[1])/562;
+      // Clamp the TRANSLATION, not each vertex (otherwise polygons collapse to lines).
+      dx=Math.max(-Math.min(...start.points.map(p=>p[0])),Math.min(1-Math.max(...start.points.map(p=>p[0])),dx));
+      dy=Math.max(-Math.min(...start.points.map(p=>p[1])),Math.min(1-Math.max(...start.points.map(p=>p[1])),dy));
+      item.video_points=start.points.map(p=>[p[0]+dx,p[1]+dy]);
+      updateVideoShape(g,item);
+    })
+    .on('end',function(){delete this.__dragStart;renderVideo();renderMap();}));
+   if(active)a.video_points.forEach((p,i)=>{
+     g.append('circle').attr('class','vertex').attr('cx',p[0]*1000).attr('cy',p[1]*562)
+      .attr('r',7).attr('fill','#ffdb4d').attr('stroke','#222').attr('stroke-width',2)
+      .style('cursor','grab').call(d3.drag().filter(event=>event.button===0&&!spaceHeld)
+       .on('start',event=>event.sourceEvent.stopPropagation())
+       .on('drag',function(event){
+         const item=areas.find(x=>String(x.id)===String(a.id));if(!item)return;
+         const point=d3.pointer(event.sourceEvent,svg.node());
+         item.video_points[i]=[clamp(point[0]/1000),clamp(point[1]/562)];
+         updateVideoShape(g,item);
+       }).on('end',()=>renderVideo()));
+   });
+  }
+ });
+ drawDraftPreview();svg.style('cursor',drawing?'crosshair':zoom>1?'grab':'default');updateToolbar();
+}
+function renderMap(){
+ mapPolys.forEach(poly=>map.removeLayer(poly));mapPolys.clear();
+ areas.forEach(a=>{
+  if(!Array.isArray(a.map_points)||a.map_points.length<3)return;
+  const poly=L.polygon(a.map_points,{color:String(a.id)===String(selectedId)?'#f0a500':'#444',weight:2,fillColor:a.occupied?'red':'green',fillOpacity:.35}).addTo(map);
+  poly.on('click',()=>{if(!mapPolygonWasDragged&&String(selectedId)!==String(a.id))setSelected(a.id)});
+  const saveMapPoints=()=>{a.map_points=poly.getLatLngs()[0].map(p=>[p.lat,p.lng])};
+  poly.on('editable:vertex:dragend',saveMapPoints);
+  poly.on('editable:vertex:deleted',saveMapPoints);
+  if(String(a.id)===String(selectedId)&&poly.enableEdit)poly.enableEdit();
+  // Drag the polygon body, not its vertex handles, to move the entire footprint.
+  poly.on('mousedown',e=>{
+   const original=e.originalEvent;
+   if(original.button!==0||original.target.closest('.leaflet-vertex-icon, .leaflet-middle-icon'))return;
+   L.DomEvent.stopPropagation(original);
+   const start=L.point(original.clientX,original.clientY);
+   const points=a.map_points.map(p=>L.latLng(p[0],p[1]));
+   const projected=points.map(p=>map.project(p,map.getZoom()));
+   let moved=false;
+   map.dragging.disable();
+   const move=ev=>{
+    const offset=L.point(ev.clientX-start.x,ev.clientY-start.y);
+    if(Math.abs(offset.x)+Math.abs(offset.y)>3)moved=true;
+    if(!moved)return;
+    const next=projected.map(p=>map.unproject(p.add(offset),map.getZoom()));
+    // Move the original LatLng objects in place: Leaflet.Editable vertex
+    // markers reference these objects. Replacing them leaves handles behind.
+    const vertices=poly.getLatLngs()[0];
+    vertices.forEach((vertex,i)=>{
+     vertex.lat=next[i].lat;
+     vertex.lng=next[i].lng;
+     // Refresh the marker position while the mouse is moving.
+     if(vertex.__vertex)vertex.__vertex.setLatLng(vertex);
+    });
+    poly.redraw();
+    // Refresh midpoint handles as well as vertex handles during dragging.
+    if(poly.editor&&poly.editor.enabled()&&poly.editor.reset){
+     poly.editor.reset();
+    }
+   };
+   const end=ev=>{
+    document.removeEventListener('pointermove',move);
+    document.removeEventListener('pointerup',end);
+    document.removeEventListener('pointercancel',end);
+    map.dragging.enable();
+    if(moved){saveMapPoints();mapPolygonWasDragged=true;setSelected(a.id);setTimeout(()=>mapPolygonWasDragged=false,0)}
+    else if(String(selectedId)!==String(a.id))setSelected(a.id);
+   };
+   document.addEventListener('pointermove',move);
+   document.addEventListener('pointerup',end,{once:true});
+   document.addEventListener('pointercancel',end,{once:true});
+  });
+  mapPolys.set(a.id,poly);
+ });
+}
+let mapPolygonWasDragged=false;
+function startDraw(){drawing=true;draft=[];draftCursor=null;setSelected(null);showNotice('Click on the preview to add polygon vertices.');}
+function cancelDraw(){drawing=false;draft=[];draftCursor=null;renderVideo();}
+function finishDraw(){if(!drawing)return;if(draft.length<3){showNotice('A polygon needs at least three vertices.',true);return;}
+ const center=map.getCenter(),delta=.0004;
+ const pts=draft.map(p=>[center.lat+(0.5-p[1])*delta,center.lng+(p[0]-0.5)*delta]);
+ const used=new Set(areas.map(a=>a.label));let n=0;while(used.has('unnamed_'+n))n++;
+ const a={id:'new_'+(++tempCounter),label:'unnamed_'+n,video_points:draft.map(p=>p.slice()),map_points:pts,occupied:false};
+ areas.push(a);drawing=false;draft=[];draftCursor=null;setSelected(a.id);showNotice('Polygon created. Adjust its geographic footprint on the map, then save.');
+}
+svg.on('click',function(event){if(!drawing)return;event.preventDefault();if(event.detail>=2){finishDraw();return;}const p=normalized(event);if(draft.length>=3&&Math.hypot((p[0]-draft[0][0])*1000,(p[1]-draft[0][1])*562)<16){finishDraw();return;}draft.push(p);draftCursor=p;drawDraftPreview();}).on('mousemove',function(event){if(!drawing||!draft.length)return;draftCursor=normalized(event);drawDraftPreview();}).on('mouseleave',function(){if(!drawing)return;draftCursor=null;drawDraftPreview();}).on('dblclick',event=>{if(!drawing)return;event.preventDefault();event.stopPropagation();finishDraw()});
+$('draw-video').onclick=startDraw;$('finish-video').onclick=finishDraw;$('cancel-video').onclick=cancelDraw;
+$('delete-video').onclick=()=>{if(!selected()||!confirm('Delete the selected polygon from video and map?'))return;areas=areas.filter(a=>String(a.id)!==String(selectedId));setSelected(null);showNotice('Polygon deleted. Save changes to persist.');};
+$('polygon-name').oninput=e=>{const a=selected();if(a){a.label=e.target.value;renderMap();}};
+document.addEventListener('keydown',e=>{if(e.target.matches('input,textarea'))return;if(e.key==='Escape'&&drawing)cancelDraw();else if(e.key==='Enter'&&drawing){e.preventDefault();finishDraw();}else if((e.key==='Delete'||e.key==='Backspace')&&selected())$('delete-video').click();});
+async function load(){try{const r=await fetch(`/api/parking/${LOT_ID}/`);const d=await r.json();if(!r.ok)throw Error(d.error||'Load failed');$('lot-name').value=d.name;$('camera-url').value=d.camera_url||'';areas=d.areas||[];renderVideo();renderMap();if(d.latitude!=null&&d.longitude!=null)map.setView([d.latitude,d.longitude],d.map_zoom??17);setupCamera(d.camera_url);}catch(e){showNotice(e.message,true)}}
+function cameraMessage(t){$('camera-status').textContent=t;}
+let activeCameraUrl=null;
+function setupCamera(url){
+ url=(url||'').trim();
+ if(url===activeCameraUrl)return;
+ activeCameraUrl=url;
+ const generation=++cameraGeneration;
+ const img=$('camera-img'),vid=$('camera-video'),ph=$('video-placeholder'),frame=$('youtube-player');
+ img.onload=null;img.onerror=null;img.removeAttribute('src');img.hidden=true;
+ vid.pause();vid.removeAttribute('src');vid.load();vid.hidden=true;
+ frame.removeAttribute('src');frame.hidden=true;ph.hidden=false;cameraMessage('');
+ url=(url||'').trim();if(!url){ph.textContent='Enter a camera URL to preview.';return;}
+ let parsed;try{parsed=new URL(url);if(!['http:','https:'].includes(parsed.protocol))throw Error();}catch(e){ph.textContent='Use an HTTP(S) camera stream or YouTube URL.';return;}
+ const host=parsed.hostname.toLowerCase();
+ if(['youtube.com','www.youtube.com','m.youtube.com','youtu.be'].includes(host)){
+  const id=host==='youtu.be'?parsed.pathname.split('/')[1]:parsed.searchParams.get('v')||parsed.pathname.match(/^\/(?:live|embed)\/([^/]+)/)?.[1];
+  if(!id||!/^[A-Za-z0-9_-]{11}$/.test(id)){ph.textContent='Invalid YouTube video URL.';return;}
+  frame.hidden=false;ph.hidden=true;
+  frame.src=`https://www.youtube.com/embed/${id}?autoplay=1&mute=1&controls=0&disablekb=1&fs=0&rel=0&playsinline=1`;
+  return;
+ }
+ if(/\.(m3u8|mp4|webm)(?:\?|$)/i.test(url)){vid.src=url;vid.hidden=false;ph.hidden=true;vid.onerror=()=>cameraMessage('Video playback depends on browser support.');return;}
+ img.onload=()=>{if(generation!==cameraGeneration)return;img.hidden=false;ph.hidden=true;};
+ img.onerror=()=>{if(generation!==cameraGeneration)return;img.hidden=true;ph.hidden=false;ph.textContent='Could not load this HTTP camera stream.';};img.src=url;
+}
+const zoomLayer=$('video-zoom-layer'),videoWrap=$('video-wrap');
+let zoom=1,zoomX=0,zoomY=0,spaceHeld=false,panState=null;
+function applyZoom(){
+ zoomLayer.style.transform=`translate(${zoomX}px,${zoomY}px) scale(${zoom})`;
+ svg.style('cursor',drawing?'crosshair':zoom>1?'grab':'default');
+}
+function limitPan(){
+ const rect=videoWrap.getBoundingClientRect();
+ zoomX=Math.max(-rect.width*(zoom-1)/2,Math.min(rect.width*(zoom-1)/2,zoomX));
+ zoomY=Math.max(-rect.height*(zoom-1)/2,Math.min(rect.height*(zoom-1)/2,zoomY));
+}
+videoWrap.addEventListener('wheel',event=>{
+ event.preventDefault();event.stopPropagation();
+ const rect=videoWrap.getBoundingClientRect();
+ const x=event.clientX-rect.left-rect.width/2,y=event.clientY-rect.top-rect.height/2;
+ const unit=event.deltaMode===1?16:event.deltaMode===2?rect.height:1;
+ // Clamp huge wheel bursts from Chromium/mouse drivers.
+ const delta=Math.max(-120,Math.min(120,event.deltaY*unit));
+ if(!delta)return;
+ const next=Math.max(1,Math.min(5,zoom*Math.exp(-delta*.0015)));
+ const ratio=next/zoom;
+ zoomX=x-(x-zoomX)*ratio;zoomY=y-(y-zoomY)*ratio;zoom=next;
+ if(zoom<=1.00001){zoom=1;zoomX=0;zoomY=0;}
+ limitPan();applyZoom();
+},{passive:false,capture:true});
+// Drag empty video background to pan; hold Space to pan over polygons too.
+videoWrap.addEventListener('pointerdown',event=>{
+ if(event.button!==0&&event.button!==1)return;
+ if(drawing&&!spaceHeld)return;
+ if(zoom<=1)return;
+ if(!spaceHeld&&event.button===0&&event.target.closest('polygon,circle'))return;
+ event.preventDefault();event.stopPropagation();
+ panState={id:event.pointerId,x:event.clientX,y:event.clientY,panX:zoomX,panY:zoomY};
+ videoWrap.setPointerCapture(event.pointerId);
+ videoWrap.style.cursor='grabbing';
+},true);
+videoWrap.addEventListener('pointermove',event=>{
+ if(!panState||event.pointerId!==panState.id)return;
+ zoomX=panState.panX+event.clientX-panState.x;
+ zoomY=panState.panY+event.clientY-panState.y;
+ limitPan();applyZoom();videoWrap.style.cursor='grabbing';
+});
+function endPan(event){if(panState&&event.pointerId===panState.id){panState=null;videoWrap.style.cursor='';}}
+videoWrap.addEventListener('pointerup',endPan);
+videoWrap.addEventListener('pointercancel',endPan);
+videoWrap.addEventListener('lostpointercapture',()=>{panState=null;videoWrap.style.cursor='';});
+document.addEventListener('keydown',event=>{if(event.code==='Space'&&!event.target.matches('input,textarea,button')){spaceHeld=true;if(zoom>1)event.preventDefault();}});
+document.addEventListener('keyup',event=>{if(event.code==='Space')spaceHeld=false;});
+window.addEventListener('blur',()=>spaceHeld=false);
+videoWrap.addEventListener('dblclick',event=>{if(drawing)return;zoom=1;zoomX=0;zoomY=0;applyZoom();});
+$('camera-url').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();setupCamera(e.target.value);}});
+$('camera-url').addEventListener('change',e=>setupCamera(e.target.value));
+async function searchPlaces(){const q=$('place-search').value.trim(),results=$('search-results');results.replaceChildren();if(q.length<2)return;const status=document.createElement('div');status.className='list-group-item';status.textContent='Searching…';results.append(status);
+ try{const r=await fetch(`/api/places/search/?q=${encodeURIComponent(q)}`);const d=await r.json();if(!r.ok)throw Error(d.error||'Search failed');results.replaceChildren();if(!d.results.length){status.textContent='No locations found.';results.append(status);return;}
+ d.results.forEach(place=>{const btn=document.createElement('button');btn.type='button';btn.className='list-group-item list-group-item-action small';btn.textContent=place.name;btn.onclick=()=>{map.setView([place.lat,place.lon],13);if(searchMarker)map.removeLayer(searchMarker);searchMarker=L.marker([place.lat,place.lon]).addTo(map).bindPopup(place.name).openPopup();results.replaceChildren();};results.append(btn)});
+ }catch(e){status.textContent=e.message;results.replaceChildren(status);}}
+$('search-btn').onclick=searchPlaces;$('place-search').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();searchPlaces()}});
+$('save').onclick=async()=>{if(drawing){showNotice('Finish or cancel drawing before saving.',true);return;}const payload={id:LOT_ID,name:$('lot-name').value,camera_url:$('camera-url').value,latitude:map.getCenter().lat,longitude:map.getCenter().lng,map_zoom:map.getZoom(),areas:areas.map(a=>({...a,id:typeof a.id==='string'?null:a.id}))};try{const r=await fetch('/api/parking/save/',{method:'POST',headers:{'Content-Type':'application/json','X-CSRFToken':'{{ csrf_token }}'},body:JSON.stringify(payload)});const d=await r.json();if(!r.ok)throw Error(d.error||'Save failed');areas=d.areas;renderVideo();renderMap();showNotice('Saved successfully.');}catch(e){showNotice(e.message,true)}};
+$('delete-lot').onclick=async()=>{if(!confirm('Delete this parking lot and all polygons?'))return;const r=await fetch(`/api/parking/${LOT_ID}/delete/`,{method:'POST',headers:{'X-CSRFToken':'{{ csrf_token }}'}});if(r.ok)location.href='/dashboard/';else showNotice('Could not delete parking lot.',true)};
+const idx=LOTS.indexOf(LOT_ID);$('previous').href='/parking/'+LOTS[(idx-1+LOTS.length)%LOTS.length]+'/';$('next').href='/parking/'+LOTS[(idx+1)%LOTS.length]+'/';if(LOTS.length<2){$('previous').classList.add('disabled');$('next').classList.add('disabled')}
+const proto=location.protocol==='https:'?'wss':'ws';const ws=new WebSocket(`${proto}://${location.host}/ws/org/${ORG_ID}/`);ws.onmessage=e=>{const msg=JSON.parse(e.data);if(msg.type==='area_status'&&msg.parking_lot_id===LOT_ID){const a=areas.find(x=>x.id===msg.area_id);if(a){a.occupied=msg.occupied;renderVideo();renderMap()}}else if(msg.lot&&msg.lot.id===LOT_ID){areas=msg.lot.areas;renderVideo();renderMap()}};
+load();setTimeout(()=>map.invalidateSize(),300);
+</script>{% endblock %}

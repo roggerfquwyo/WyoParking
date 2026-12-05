@@ -1,0 +1,5 @@
+Django>=5.2,<5.3
+channels[daphne]>=4.2,<5
+channels-redis>=4.2,<5
+Pillow>=11.0
+requests>=2.32
