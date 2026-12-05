@@ -1,82 +1,201 @@
-# WyoParking — Django parking monitoring MVP
+# WyoParking
 
-A local-first starter application using Django + SQLite, Django Channels/WebSockets, Leaflet/OpenStreetMap, D3.js, and Bootstrap. It includes organization registration and approval, organization dashboards, a parking-lot editor, public nearby search, public map view, and a Python agent API.
+An AI-powered parking monitoring system designed to provide real-time parking space availability using surveillance cameras, computer vision, and distributed processing.
 
-## Features and important implementation choices
+## 1. Overview
 
-- A custom email-based Django user model. Organizations are pending and inactive until the super administrator approves them.
-- A parking lot belongs to one organization; each lot has camera URL, center and optional rectangle corners; each polygon stores normalized video points, geographic map points, and an `occupied` boolean. `false` is green and `true` is red; both use 40% fill opacity.
-- Browser dashboards receive area-state updates over Channels WebSockets. Local setup uses an in-memory channel layer. For multiple workers/production, configure Redis (example in `settings.py`).
-- Public endpoints intentionally do not return camera URLs. Camera feeds can be sensitive. Do not place camera credentials in public URLs.
-- The Python agent uses a bearer token, a snapshot endpoint, a change-feed endpoint, and an area-state update endpoint. It polls the change feed asynchronously with `aiohttp`; the web dashboards use WebSockets. This is intentionally simple for a starter, not a durable event queue.
-- Leaflet/Nominatim/OSM and Bootstrap/D3 are loaded from public CDNs. The map search uses Nominatim's public endpoint: follow its usage policy and add an appropriate proxy/rate limiting before public deployment.
+WyoParking is composed of two main modules:
 
-## Local installation (Windows PowerShell)
+### Web Application
 
-1. Install Python 3.11 or 3.12. Extract the project ZIP and open PowerShell in the extracted `parking_project` folder.
-2. Create and activate a virtual environment:
+The first module is a web application developed using Django. It allows organizations to register their cameras, configure parking lots, define individual parking spaces, and monitor their availability in real time.
 
-   ```powershell
-   py -3.12 -m venv .venv
-   .\.venv\Scripts\Activate.ps1
-   python -m pip install --upgrade pip
-   pip install -r requirements.txt
-   ```
+The web application also provides a public interface where users can find nearby parking lots and check the availability of parking spaces.
 
-3. Create the database tables:
+A super administrator is responsible for approving organizations that request access to the platform and managing centralized processing permissions.
 
-   ```powershell
-   python manage.py makemigrations core
-   python manage.py migrate
-   python manage.py createsuperuser
-   ```
+### Computer Vision Module
 
-   Use your own email as the superuser username/email when prompted. The superuser is the platform administrator.
+The second module is the computer vision agent (`yolo_parking_agent.py`), responsible for detecting vehicles, determining parking space occupancy, and sending this information to the Django application, where it is published for public users.
 
-4. Start the development server:
+The agent uses YOLO for vehicle detection and geometric intersection between detected vehicles and predefined parking polygons to determine occupancy.
 
-   ```powershell
-   python manage.py runserver
-   ```
+## 2. Distributed Processing Architecture
 
-5. Open `http://127.0.0.1:8000/`. Use `http://127.0.0.1:8000/django-admin/` for Django's built-in admin.
-6. Open `/register/` to submit an organization request. Sign in as the superuser, open `/super-admin/`, and approve it. **For this MVP, account password provisioning is manual:** open Django admin → Users, choose the approved organization, and use the password-change workflow / Django admin user form to set a password. A production system should email a one-time password-setup link instead of having an administrator set or share passwords.
-7. Sign in as the organization email/password. Add a parking lot from the dashboard, enter a camera stream URL and search for the parking location. Draw polygons over the video preview, adjust their map footprint, and save.
-8. Public visitors can use `/explore/`; browser geolocation must be allowed. Organizations only appear in nearby search if at least one lot has coordinates.
+WyoParking was designed with distributed processing in mind. The Django application and the computer vision agents can run on different servers, allowing computationally intensive tasks to be separated from the web application.
 
-## Run the Python monitoring agent
+Each organization can choose between two processing options:
 
-Generate a token while signed in to the organization dashboard using **Generate agent token**. Copy it immediately; it is shown only once. In another PowerShell terminal:
+- **Centralized processing:** Organizations can use the computational resources provided by WyoParking, subject to approval by the super administrator.
+- **Independent processing:** Organizations can configure and run their own computer vision agent using their own computational infrastructure.
 
-```powershell
-$env:PARKSCOPE_URL = "http://127.0.0.1:8000"
-$env:PARKSCOPE_TOKEN = "paste-token-here"
-python .\agent\parking_agent.py --snapshot
-python .\agent\parking_agent.py --poll-seconds 3
+The second option was designed for organizations that do not want to publicly expose their camera streams. These organizations can process video streams within their private networks and send only parking occupancy information to the WyoParking web application.
+
+## 3. Installation
+
+### 3.1. Clone the repository
+
+```bash
+git clone https://github.com/roggerfquwyo/WyoParking.git
+cd WyoParking
 ```
 
-To set an area's state (replace `12` with a real area ID):
+### 3.2. Install the web application
 
-```powershell
-python .\agent\parking_agent.py --set-area 12 --occupied true
-python .\agent\parking_agent.py --set-area 12 --occupied false
+Create and activate a Python virtual environment:
+
+```bash
+python -m venv env_django
+source env_django/bin/activate
 ```
 
-The initial snapshot includes the camera URLs and polygons for the token's organization. The change feed returns updated parking-lot configurations. The `occupied` API validates that an area belongs to the same organization as the agent token.
+Install the required dependencies:
 
-## API summary
+```bash
+pip install -r requirements_django.txt
+```
 
-- `GET /api/agent/snapshot/` — authenticated by `Authorization: Bearer <token>`; all lots, camera URLs and areas for the organization.
-- `GET /api/agent/events/?since=<ISO timestamp>` — authenticated change feed for configuration updates.
-- `POST /api/agent/area/<area_id>/state/` — JSON `{"occupied": true}` or `false`; publishes a WebSocket update.
-- `GET /ws/org/<organization_id>/` — browser WebSocket updates. Public consumers receive status and map data only; camera URLs are not broadcast.
-- `GET /api/nearby/?lat=<latitude>&lng=<longitude>` — three closest organizations with geolocated lots.
-- `GET /api/organization/<id>/lots/` — public map geometry and state; excludes camera URLs.
+### 3.3. Initialize the database
 
-## Before deploying publicly — required hardening
+Apply the database migrations:
 
-This is a starter project, not a production-ready security review. Use HTTPS, a strong `DJANGO_SECRET_KEY`, `DEBUG=0`, restricted `ALLOWED_HOSTS`, secure cookies, rate limiting, email verification and password-setup links. Add audit logs and a durable outbox/change log so lot deletions are delivered reliably to agents; the starter feed cannot reliably report deletions across restarts. Use Redis for Channels with multiple workers. Consider moving from SQLite to PostgreSQL for concurrent updates. Validate polygon point counts/ranges and camera URLs, prevent SSRF if the server ever fetches user-supplied camera URLs, restrict camera streams to authorized viewers, and configure a production-grade camera proxy or supported HLS/WebRTC player as needed. The browser cannot display every RTSP/IP-camera URL directly; most RTSP streams require a gateway to HLS/WebRTC/MJPEG.
+```bash
+python manage.py migrate
+```
 
-## Known MVP limitations
+Create a super administrator account:
 
-The video overlay and geographic map polygons are linked by their area ID and deletion is synchronized. New video polygons are initially projected approximately around the current map center; the administrator must adjust the map footprint to georeference it. For precise editor-grade vertex dragging on both surfaces, add Leaflet.Editable/Leaflet-Geoman and D3 drag handles. Camera preview compatibility depends on the stream type and CORS/server settings. Add an email-based password setup workflow before real customers use the system.
+```bash
+python manage.py createsuperuser
+```
+
+### 3.4. Run the web application
+
+```bash
+python manage.py runserver 8000
+```
+
+The application will be available at:
+
+```text
+http://127.0.0.1:8000/
+```
+
+The port can be changed according to your requirements.
+
+## 4. Computer Vision Module Installation
+
+The computer vision module can be installed on the same machine as the web application or on a separate processing server.
+
+### 4.1. Create a virtual environment
+
+```bash
+python -m venv env_agents
+source env_agents/bin/activate
+```
+
+### 4.2. Install the required dependencies
+
+```bash
+pip install -r requirements_agents.txt
+```
+
+FFmpeg is also required for processing YouTube live streams. On Ubuntu, it can be installed using:
+
+```bash
+sudo apt install ffmpeg
+```
+
+### 4.3. Run the YOLO parking agent
+
+The following command starts the agent responsible for detecting vehicles and determining parking space availability:
+
+```bash
+python agent/yolo_parking_agent.py \
+    --base-url "http://127.0.0.1:8000" \
+    --token TOKEN \
+    --interval 10 \
+    --device gpu \
+    --gpu-batch-size 4 \
+    --imgsz 1280 \
+    --show-videos
+```
+
+The `--base-url` argument must point to the server where the Django application is deployed.
+
+Replace `TOKEN` with a valid token generated through the web application.
+
+The default vehicle detection model is `yolo26s.pt`.
+
+### 4.4. Agent configuration
+
+| Argument | Description | Default |
+|---|---|---|
+| `--base-url` | URL of the Django application | `http://127.0.0.1:8080` |
+| `--token` | Authentication token | Required |
+| `--interval` | Minimum time between processing cycles, in seconds | 3 |
+| `--device` | Inference device (`cpu` or `gpu`) | `cpu` |
+| `--gpu-batch-size` | Maximum GPU inference batch size | 4 |
+| `--weights` | YOLO model weights | `yolo26s.pt` |
+| `--imgsz` | YOLO inference image size | 960 |
+| `--confidence` | Minimum vehicle detection confidence | 0.25 |
+| `--overlap-threshold` | Minimum vehicle and parking polygon overlap | 0.25 |
+| `--concurrency` | Maximum concurrent API updates | 8 |
+| `--show-videos` | Display live camera streams and parking occupancy | Disabled |
+| `--output-folder` | Directory for saving parking polygon image crops | Disabled |
+| `--once` | Execute a single processing cycle and exit | Disabled |
+
+GPU processing requires a CUDA-compatible PyTorch installation and a supported NVIDIA GPU.
+
+## 5. Authentication and Processing Options
+
+Processing agents authenticate with the Django application using bearer tokens. These tokens can be generated by either the super administrator or individual organizations.
+
+### 5.1. Token generated by the super administrator
+
+When a token is generated by the super administrator, parking occupancy processing can be performed using WyoParking's computational infrastructure.
+
+Organizations must be granted centralized processing permissions by the super administrator and must explicitly accept this service.
+
+In this configuration, camera streams must be accessible from the centralized processing server. Organizations do not need to run their own computer vision agents.
+
+A single centralized agent can process cameras from multiple authorized organizations.
+
+### 5.2. Token generated by an organization
+
+When an organization generates its own token, it is responsible for running the computer vision agent on its own infrastructure.
+
+This configuration is particularly useful for organizations using private surveillance cameras that are only accessible within their internal networks.
+
+The agent processes the camera streams locally and sends parking occupancy information to the Django application.
+
+An organization using its own processing token cannot simultaneously use centralized processing.
+
+## 6. Supported Camera Streams
+
+WyoParking supports the following types of live video sources:
+
+- Public HTTP/HTTPS surveillance camera streams, including MJPEG streams.
+- Private HTTP/HTTPS surveillance camera streams accessible from the processing agent's network.
+- YouTube live video streams.
+
+Private camera streams do not need to be publicly exposed when an organization runs its own processing agent. However, displaying those streams in the web interface requires the user's browser to have access to them.
+
+## 7. Authors
+
+- Roger Figueroa Quintero
+- Imam Hussain
+
+## 8. License
+
+**Proprietary Software — Commercial License Required**
+
+Copyright © 2026 Roger Figueroa Quintero and Imam Hussain. All rights reserved.
+
+WyoParking is proprietary software. Public access to this repository does not grant permission to use, reproduce, modify, distribute, or deploy the software.
+
+Commercial, institutional, and organizational use requires a separate paid license and prior written authorization from the copyright holders.
+
+For licensing inquiries, please contact the authors.
+
+Third-party libraries, frameworks, and model weights remain subject to their respective licenses.
