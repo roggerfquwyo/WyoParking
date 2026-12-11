@@ -360,6 +360,13 @@ def detect(model, packets, args, classes):
             raise RuntimeError('Unexpected YOLO result count')
         for (lot, frame), prediction in zip(batch, predictions):
             boxes = [] if prediction.boxes is None else prediction.boxes.xyxy.detach().cpu().numpy()
+            # Draw YOLO detections in orange (OpenCV uses BGR: 0, 165, 255).
+            if args.show_bboxes:
+                import cv2
+                for x1, y1, x2, y2 in boxes:
+                    p1 = (int(round(float(x1))), int(round(float(y1))))
+                    p2 = (int(round(float(x2))), int(round(float(y2))))
+                    cv2.rectangle(frame, p1, p2, (0, 165, 255), 2)
             states = {}
             for area in lot.get('areas') or []:
                 points = polygon_pixels(area, frame)
@@ -418,6 +425,8 @@ async def main():
     parser.add_argument('--output-folder', '--folder', type=Path)
     parser.add_argument('--concurrency', type=int, default=8)
     parser.add_argument('--show-videos', action='store_true')
+    parser.add_argument('--show-bboxes', action='store_true',
+                        help='Display YOLO-detected bounding boxes in orange')
     parser.add_argument('--once', action='store_true', help='Wait for initial frames, perform one inference cycle, then exit')
     parser.add_argument('--overlap-threshold', type=float, default=0.25)
     parser.add_argument('--device', choices=('cpu','gpu'), default='cpu')
@@ -461,6 +470,13 @@ async def main():
                     generation += 1
                     packets = await collect(cameras,lots,generation,args.startup_timeout if args.once else args.frame_timeout)
                     results = await asyncio.to_thread(detect,model,packets,args,classes)
+                    if args.show_bboxes:
+                        import cv2
+                        for lot, annotated_frame, _ in results:
+                            window = f"YOLO detections - Lot {lot['id']}: {lot.get('name', 'parking')}"
+                            cv2.imshow(window, annotated_frame)
+                        if cv2.waitKey(1) & 255 in (ord('q'), 27):
+                            cameras.quit_all.set()
                     await asyncio.gather(*(update(area, states[area['id']]) for lot,frame,states in results for area in lot.get('areas',[]) if area.get('id') in states))
                     cameras.sync(lots)
                     if args.output_folder:
@@ -479,6 +495,9 @@ async def main():
                     await asyncio.sleep(min(0.1,max(0,args.interval-(time.monotonic()-start))))
         finally:
             cameras.close()
+            if args.show_bboxes:
+                import cv2
+                cv2.destroyAllWindows()
 
 
 if __name__ == '__main__':
