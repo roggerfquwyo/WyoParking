@@ -98,7 +98,7 @@ def youtube_frames(url, stop, pump):
         stop_process(streamlink)
 
 
-def camera_process(lot, inbox, stop, quit_all, show, output_folder, interval, request, frames_out):
+def camera_process(lot, inbox, stop, quit_all, show, output_folder, interval, request, frames_out, show_boxes=False):
     # Each child owns its GUI and decoder; requested frames go to the coordinator.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     import cv2
@@ -139,6 +139,13 @@ def camera_process(lot, inbox, stop, quit_all, show, output_folder, interval, re
                 polygon = polygon_pixels(area, frame)
                 if polygon is not None:
                     cv2.polylines(display, [polygon], True, (0,0,255) if area.get('occupied') else (0,255,0), 2)
+            if show_boxes:
+                h, w = frame.shape[:2]
+                for x1, y1, x2, y2 in lot.get('_yolo_boxes', []):
+                    cv2.rectangle(display,
+                                  (round(x1 * (w-1)), round(y1 * (h-1))),
+                                  (round(x2 * (w-1)), round(y2 * (h-1))),
+                                  (0, 165, 255), 2)
             cv2.imshow(name, display)
         return pump(1)
 
@@ -226,13 +233,16 @@ def camera_process(lot, inbox, stop, quit_all, show, output_folder, interval, re
 
 
 class Cameras:
-    def __init__(self, show, output_folder, interval):
+    def __init__(self, show, output_folder, interval, show_boxes=False):
         self.ctx = mp.get_context('spawn')
         self.quit_all = self.ctx.Event()
         self.show, self.output_folder, self.interval = show, output_folder, interval
         self.workers = {}
+        self.show_boxes = show_boxes
+        self.boxes = {}
 
     def retire(self, key):
+        self.boxes.pop(key, None)
         url, process, inbox, stop, request, frames_out = self.workers.pop(key)
         stop.set()
         process.join(timeout=12)
@@ -253,11 +263,13 @@ class Cameras:
             if key not in wanted or url != wanted[key]['camera_url'].strip() or not process.is_alive():
                 self.retire(key)
         for key, lot in wanted.items():
+            if self.show_boxes:
+                lot = dict(lot, _yolo_boxes=self.boxes.get(key, []))
             if key not in self.workers:
                 inbox, stop = self.ctx.Queue(maxsize=1), self.ctx.Event()
                 request = self.ctx.Value("L", 0)
                 frames_out = self.ctx.Queue(maxsize=1)
-                process = self.ctx.Process(target=camera_process, args=(lot, inbox, stop, self.quit_all, self.show, self.output_folder, self.interval, request, frames_out))
+                process = self.ctx.Process(target=camera_process, args=(lot, inbox, stop, self.quit_all, self.show, self.output_folder, self.interval, request, frames_out, self.show_boxes))
                 process.start()
                 self.workers[key] = (lot['camera_url'].strip(), process, inbox, stop, request, frames_out)
             else:
@@ -360,13 +372,13 @@ def detect(model, packets, args, classes):
             raise RuntimeError('Unexpected YOLO result count')
         for (lot, frame), prediction in zip(batch, predictions):
             boxes = [] if prediction.boxes is None else prediction.boxes.xyxy.detach().cpu().numpy()
-            # Draw YOLO detections in orange (OpenCV uses BGR: 0, 165, 255).
-            if args.show_bboxes:
-                import cv2
-                for x1, y1, x2, y2 in boxes:
-                    p1 = (int(round(float(x1))), int(round(float(y1))))
-                    p2 = (int(round(float(x2))), int(round(float(y2))))
-                    cv2.rectangle(frame, p1, p2, (0, 165, 255), 2)
+            if args.show_boxes:
+                h, w = frame.shape[:2]
+                lot['_yolo_boxes'] = [
+                    [max(0.0, min(1.0, float(v) / d))
+                     for v, d in zip(b, (max(w-1, 1), max(h-1, 1), max(w-1, 1), max(h-1, 1)))]
+                    for b in boxes
+                ]
             states = {}
             for area in lot.get('areas') or []:
                 points = polygon_pixels(area, frame)
@@ -425,8 +437,7 @@ async def main():
     parser.add_argument('--output-folder', '--folder', type=Path)
     parser.add_argument('--concurrency', type=int, default=8)
     parser.add_argument('--show-videos', action='store_true')
-    parser.add_argument('--show-bboxes', action='store_true',
-                        help='Display YOLO-detected bounding boxes in orange')
+    parser.add_argument('--show-boxes', action='store_true', help='Show orange YOLO bounding boxes in the existing video windows (implies --show-videos)')
     parser.add_argument('--once', action='store_true', help='Wait for initial frames, perform one inference cycle, then exit')
     parser.add_argument('--overlap-threshold', type=float, default=0.25)
     parser.add_argument('--device', choices=('cpu','gpu'), default='cpu')
@@ -448,7 +459,7 @@ async def main():
     classes = [int(i) for i,n in names.items() if str(n).lower() in {'car','bus','truck'}]
     if not classes:
         parser.error('Weights have no car, bus or truck classes')
-    cameras = Cameras(args.show_videos, None, args.interval)
+    cameras = Cameras(args.show_videos or args.show_boxes, None, args.interval, args.show_boxes)
     base = args.base_url.rstrip('/')
     generation = 0
     semaphore = asyncio.Semaphore(args.concurrency)
@@ -470,13 +481,9 @@ async def main():
                     generation += 1
                     packets = await collect(cameras,lots,generation,args.startup_timeout if args.once else args.frame_timeout)
                     results = await asyncio.to_thread(detect,model,packets,args,classes)
-                    if args.show_bboxes:
-                        import cv2
-                        for lot, annotated_frame, _ in results:
-                            window = f"YOLO detections - Lot {lot['id']}: {lot.get('name', 'parking')}"
-                            cv2.imshow(window, annotated_frame)
-                        if cv2.waitKey(1) & 255 in (ord('q'), 27):
-                            cameras.quit_all.set()
+                    if args.show_boxes:
+                        for lot, _, _ in results:
+                            cameras.boxes[lot['id']] = lot.get('_yolo_boxes', [])
                     await asyncio.gather(*(update(area, states[area['id']]) for lot,frame,states in results for area in lot.get('areas',[]) if area.get('id') in states))
                     cameras.sync(lots)
                     if args.output_folder:
@@ -495,9 +502,6 @@ async def main():
                     await asyncio.sleep(min(0.1,max(0,args.interval-(time.monotonic()-start))))
         finally:
             cameras.close()
-            if args.show_bboxes:
-                import cv2
-                cv2.destroyAllWindows()
 
 
 if __name__ == '__main__':
